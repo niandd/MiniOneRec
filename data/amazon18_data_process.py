@@ -382,26 +382,26 @@ def load_review_data_amazon18_style(reviews, user2index, item2index):
 def create_item_features_amazon18_style(metadata, item2index, id_title):
     """Create item features like amazon18_data_process"""
     item2feature = collections.defaultdict(dict)
-    
+
     # Create a mapping from asin to metadata
     asin_to_meta = {}
     for meta in metadata:
         asin_to_meta[meta['asin']] = meta
-    
+
     for item_asin, item_id in item2index.items():
         if item_asin in asin_to_meta:
             meta = asin_to_meta[item_asin]
-            
+
             title = id_title.get(item_asin, clean_text(meta.get("title", "")))
-            
+
             descriptions = meta.get("description", "")
             if descriptions:
                 descriptions = clean_text(descriptions)
             else:
                 descriptions = ""
-                
+
             brand = meta.get("brand", "").replace("by\n", "").strip()
-            
+
             categories = meta.get("categories", [])
             if categories and len(categories) > 0:
                 # Handle both list and string formats
@@ -411,7 +411,7 @@ def create_item_features_amazon18_style(metadata, item2index, id_title):
                     for cat_group in categories:
                         flat_categories.extend(cat_group)
                     categories = flat_categories
-                
+
                 # Filter out invalid categories
                 new_categories = []
                 for category in categories:
@@ -420,15 +420,140 @@ def create_item_features_amazon18_style(metadata, item2index, id_title):
                 categories = ",".join(new_categories).strip()
             else:
                 categories = ""
-            
+
             item2feature[item_id] = {
                 "title": title,
                 "description": descriptions,
                 "brand": brand,
                 "categories": categories
             }
-    
+
     return item2feature
+
+
+def expand_items_by_interaction_time(reviews, user2index, item2index, metadata, id_title):
+    """
+    Expand items based on interaction timestamps.
+    Each (item, timestamp) pair gets a unique expanded_item_id.
+
+    Args:
+        reviews: List of review dictionaries
+        user2index: Mapping from original user_id to index
+        item2index: Mapping from original item asin to index
+        metadata: List of metadata dictionaries
+        id_title: Mapping from item asin to title
+
+    Returns:
+        expanded_item_dict: {expanded_id: {'id': expanded_id, 'text': [title, description], 'time': timestamp}}
+        user_expanded_item_mapping: {user_index: [list of expanded_item_ids]}
+        original_item_mapping: {expanded_id: original_item_id}
+    """
+    # Create a mapping from asin to metadata
+    asin_to_meta = {}
+    for meta in metadata:
+        asin_to_meta[meta['asin']] = meta
+
+    # Expanded item dictionary
+    expanded_item_dict = {}
+    # Mapping from user to their interacted expanded items
+    user_expanded_item_mapping = collections.defaultdict(list)
+    # Mapping from expanded_id to original item_id
+    original_item_mapping = {}
+
+    # Track (item_asin, timestamp) to expanded_id
+    item_time_to_expanded_id = {}
+
+    expanded_id_counter = 0
+
+    # Sort reviews by timestamp to ensure chronological processing
+    sorted_reviews = sorted(reviews, key=lambda x: int(x['unixReviewTime']))
+
+    for review in tqdm(sorted_reviews, desc="Expanding items by interaction time"):
+        user_asin = review['reviewerID']
+        item_asin = review['asin']
+        timestamp = int(review['unixReviewTime'])
+
+        # Skip if user or item not in index
+        if user_asin not in user2index or item_asin not in item2index:
+            continue
+
+        user_idx = user2index[user_asin]
+        original_item_id = item2index[item_asin]
+
+        # Create unique key for (item, timestamp)
+        item_time_key = (item_asin, timestamp)
+
+        # If this (item, timestamp) combination hasn't been seen, create new expanded_id
+        if item_time_key not in item_time_to_expanded_id:
+            expanded_id = expanded_id_counter
+            item_time_to_expanded_id[item_time_key] = expanded_id
+
+            # Get item text information
+            title = id_title.get(item_asin, "")
+            description = ""
+
+            if item_asin in asin_to_meta:
+                meta = asin_to_meta[item_asin]
+                if not title:
+                    title = clean_text(meta.get("title", ""))
+                descriptions = meta.get("description", "")
+                if descriptions:
+                    description = clean_text(descriptions)
+
+            # Store expanded item information
+            expanded_item_dict[expanded_id] = {
+                'id': expanded_id,
+                'text': [title, description],
+                'time': timestamp
+            }
+
+            # Store mapping from expanded_id to original item_id
+            original_item_mapping[expanded_id] = original_item_id
+
+            expanded_id_counter += 1
+        else:
+            expanded_id = item_time_to_expanded_id[item_time_key]
+
+        # Record user's interaction with this expanded item
+        user_expanded_item_mapping[user_idx].append(expanded_id)
+
+    # Convert defaultdict to regular dict for cleaner output
+    user_expanded_item_mapping = dict(user_expanded_item_mapping)
+
+    print(f"Original items: {len(item2index)}")
+    print(f"Expanded items: {len(expanded_item_dict)}")
+    print(f"Users with interactions: {len(user_expanded_item_mapping)}")
+
+    return expanded_item_dict, user_expanded_item_mapping, original_item_mapping
+
+
+def save_expanded_item_data(expanded_item_dict, user_expanded_item_mapping, original_item_mapping, output_path, dataset_name):
+    """
+    Save expanded item data to JSON files.
+
+    Args:
+        expanded_item_dict: Dictionary of expanded items
+        user_expanded_item_mapping: User to expanded items mapping
+        original_item_mapping: Expanded ID to original item ID mapping
+        output_path: Output directory path
+        dataset_name: Name of the dataset
+    """
+    check_path(os.path.join(output_path, dataset_name))
+
+    # Save expanded item dictionary
+    expanded_item_file = os.path.join(output_path, dataset_name, f'{dataset_name}.expanded_item.json')
+    write_json_file(expanded_item_dict, expanded_item_file)
+    print(f"Saved expanded items to: {expanded_item_file}")
+
+    # Save user-expanded_item mapping
+    user_mapping_file = os.path.join(output_path, dataset_name, f'{dataset_name}.user_expanded_item.json')
+    write_json_file(user_expanded_item_mapping, user_mapping_file)
+    print(f"Saved user-expanded_item mapping to: {user_mapping_file}")
+
+    # Save original item mapping
+    original_mapping_file = os.path.join(output_path, dataset_name, f'{dataset_name}.expanded_to_original.json')
+    write_json_file(original_item_mapping, original_mapping_file)
+    print(f"Saved expanded_id to original_id mapping to: {original_mapping_file}")
 
 
 def process_dataset_recursive(args, metadata, reviews, start_timestamp, end_timestamp):
@@ -569,5 +694,34 @@ if __name__ == '__main__':
     
     write_remap_index(user2index, os.path.join(args.output_path, args.dataset, f'{args.dataset}.user2id'))
     write_remap_index(item2index, os.path.join(args.output_path, args.dataset, f'{args.dataset}.item2id'))
-    
+
+    # ========== NEW FUNCTIONALITY: Expand items by interaction time ==========
+    print("\n" + "="*60)
+    print("Expanding items by interaction time...")
+    print("="*60)
+
+    expanded_item_dict, user_expanded_item_mapping, original_item_mapping = expand_items_by_interaction_time(
+        filtered_reviews, user2index, item2index, metadata, id_title
+    )
+
+    # Save expanded item data
+    save_expanded_item_data(
+        expanded_item_dict,
+        user_expanded_item_mapping,
+        original_item_mapping,
+        args.output_path,
+        args.dataset
+    )
+
+    # Print example of expanded items
+    print("\nExample of expanded items:")
+    for i, (exp_id, item_data) in enumerate(list(expanded_item_dict.items())[:3]):
+        print(f"  Expanded ID {exp_id}:")
+        print(f"    Text: {item_data['text']}")
+        print(f"    Time: {item_data['time']} ({datetime.datetime.fromtimestamp(item_data['time'])})")
+        print(f"    Original Item ID: {original_item_mapping[exp_id]}")
+        print()
+
+    print("="*60)
     print("Processing completed!")
+    print("="*60)
